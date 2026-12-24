@@ -1,0 +1,2 @@
+PIXIT-SE 1.0 initial release.
+Customizable home screen, app drawer, Dock Pets, Photo Frames, folders, dock styles and Pixit WidgetEngine.

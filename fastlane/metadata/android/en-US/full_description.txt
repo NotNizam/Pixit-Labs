@@ -1,0 +1,23 @@
+PIXIT-SE is a feature-rich Android launcher developed by Pixit Labs.
+
+Make your Android home screen your own with flexible customization, interactive elements and a clean interface.
+
+FEATURES
+
+• Customizable home screen with multiple pages
+• App drawer with app search and recent apps
+• Customizable icons, sizes, shapes and spacing
+• Personalized dock styles
+• Interactive Dock Pets with different characters
+• Custom folders and layouts
+• Photo Frames for displaying personal photos
+• Pixit WidgetEngine with customizable clock styles
+• Multiple widget fonts, layouts and visual styles
+• Battery and charging indicators
+• Wi-Fi, mobile network and Bluetooth status indicators
+• Wallpaper selection and blur customization
+• Smooth app drawer animations
+
+Developed by Pixit Labs.
+
+Licensed under GNU GPL-3.0-or-later.
