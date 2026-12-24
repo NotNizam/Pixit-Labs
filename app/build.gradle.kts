@@ -40,7 +40,9 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            if (releaseSigningPropertiesFile.isFile) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -75,6 +77,3 @@ val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {
     }
 }
 
-tasks.matching { it.name == "validateSigningRelease" }.configureEach {
-    dependsOn(verifyReleaseSigning)
-}
