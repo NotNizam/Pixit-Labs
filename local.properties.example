@@ -1,0 +1,2 @@
+# Replace with the Android SDK path on your machine.
+sdk.dir=/data/data/com.termux/files/home/android-sdk

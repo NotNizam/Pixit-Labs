@@ -1,0 +1,17 @@
+# Gradle and build outputs
+.gradle/
+**/build/
+.kotlin/
+
+# Local Android / IDE configuration
+local.properties
+.idea/
+*.iml
+
+# Release signing secrets
+keystore.properties
+*.jks
+*.keystore
+
+# Temporary output
+*.log
