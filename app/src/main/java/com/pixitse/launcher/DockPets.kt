@@ -128,7 +128,7 @@ class DockPets(private val view: View, private val prefs: SharedPreferences) {
         if (!queued) {
             queued = true
             val busy = pets.any { it.mood != Mood.SIT }
-            view.postDelayed(tick, if (busy) 33L else 120L)
+            view.postDelayed(tick, if (busy) 50L else 200L)
         }
     }
 

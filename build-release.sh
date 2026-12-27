@@ -15,7 +15,7 @@ fi
 ./gradlew clean assembleRelease
 
 APK="app/build/outputs/apk/release/app-release.apk"
-DEST="$HOME/storage/downloads/PIXIT-SE-1.0-release.apk"
+DEST="$HOME/storage/downloads/PIXIT-SE-1.1.0-release.apk"
 
 if [ ! -s "$APK" ]; then
     echo "Release APK not found or empty."

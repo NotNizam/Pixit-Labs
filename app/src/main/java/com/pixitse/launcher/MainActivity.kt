@@ -154,6 +154,14 @@ class MainActivity : Activity() {
             return
         }
 
+        if (requestCode == 7501 || requestCode == 7502) {
+            val file = data?.data
+            if (resultCode == RESULT_OK && file != null) {
+                if (requestCode == 7501) writeBackup(file) else readBackup(file)
+            }
+            return
+        }
+
         if (requestCode == 7314 && resultCode == RESULT_OK) {
             val uri = data?.data ?: return
 
@@ -178,10 +186,24 @@ class MainActivity : Activity() {
                     }
                 }
 
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    WallpaperManager.getInstance(this).setStream(stream)
-                } ?: throw IllegalStateException("Unable to open selected image")
+                Thread {
+                    val result = runCatching {
+                        contentResolver.openInputStream(uri)?.use { stream ->
+                            WallpaperManager.getInstance(this).setStream(stream)
+                        } ?: throw IllegalStateException("Unable to open selected image")
+                    }
+                    runOnUiThread {
+                        result.onSuccess { wallpaperApplied(uri, persisted) }
+                            .onFailure { Toast.makeText(this, "Could not apply wallpaper: ${it.message}", Toast.LENGTH_LONG).show() }
+                    }
+                }.start()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Could not apply wallpaper: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
+    private fun wallpaperApplied(uri: android.net.Uri, persisted: Boolean) {
                 val previousUri = selectedWallpaperUri
                 selectedWallpaperUri = if (persisted) uri else null
                 getSharedPreferences("pixit_wallpaper", MODE_PRIVATE)
@@ -201,14 +223,49 @@ class MainActivity : Activity() {
                 }
 
                 Toast.makeText(this, "Wallpaper applied", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(
-                    this,
-                    "Could not apply wallpaper: ${e.message}",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+    }
+
+    private fun pickBackupFile(save: Boolean) {
+        val intent = Intent(if (save) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            .putExtra(Intent.EXTRA_TITLE, "pixit-layout.json")
+        runCatching { startActivityForResult(intent, if (save) 7501 else 7502) }
+            .onFailure { Toast.makeText(this, "No file picker found", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun writeBackup(file: android.net.Uri) {
+        val json = org.json.JSONObject()
+        for ((key, value) in getSharedPreferences("pixit_se_prefs", MODE_PRIVATE).all) {
+            val type = when (value) { is Boolean -> "b"; is Int -> "i"; is Long -> "l"; is Float -> "f"; is Set<*> -> "set"; else -> "s" }
+            val stored = if (value is Set<*>) org.json.JSONArray(value.toList()) else value
+            json.put(key, org.json.JSONObject().put("t", type).put("v", stored))
         }
+        val ok = runCatching {
+            contentResolver.openOutputStream(file, "wt")!!.use { it.write(json.toString().toByteArray()) }
+        }.isSuccess
+        Toast.makeText(this, if (ok) "Layout backed up" else "Backup failed", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun readBackup(file: android.net.Uri) {
+        val ok = runCatching {
+            val json = org.json.JSONObject(contentResolver.openInputStream(file)!!.bufferedReader().use { it.readText() })
+            require(json.has("tiles_json"))
+            val edit = getSharedPreferences("pixit_se_prefs", MODE_PRIVATE).edit().clear()
+            for (key in json.keys()) {
+                val item = json.getJSONObject(key)
+                when (item.getString("t")) {
+                    "b" -> edit.putBoolean(key, item.getBoolean("v"))
+                    "i" -> edit.putInt(key, item.getInt("v"))
+                    "l" -> edit.putLong(key, item.getLong("v"))
+                    "f" -> edit.putFloat(key, item.getDouble("v").toFloat())
+                    "set" -> item.getJSONArray("v").let { a -> edit.putStringSet(key, (0 until a.length()).map { a.getString(it) }.toSet()) }
+                    else -> edit.putString(key, item.getString("v"))
+                }
+            }
+            check(edit.commit())
+        }.isSuccess
+        Toast.makeText(this, if (ok) "Layout restored" else "Not a Pixit backup", Toast.LENGTH_SHORT).show()
+        if (ok) recreate()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -333,8 +390,11 @@ class MainActivity : Activity() {
         private val pages = 3
         private var showLabels = prefs.getBoolean("show_labels", true)
         private var currentPage = prefs.getInt("current_page", 0).coerceIn(0, pages - 1)
-        private var apps: List<LauncherApp> = loadApps()
-        private var appMap: Map<String, LauncherApp> = apps.associateBy { it.pkg }
+        private var apps: List<LauncherApp> = emptyList()
+        private var appMap: Map<String, LauncherApp> = emptyMap()
+        private var loadGeneration = 0
+        private var needsSeed = false
+        private var released = false
         private val tiles = mutableListOf<HomeTile>()
         private var drawerOpen = false
         private var customPromptOpen = false
@@ -362,6 +422,7 @@ class MainActivity : Activity() {
         private var dragTile: HomeTile? = null; private var drawerDragApp: Pair<String, String>? = null
         private var dragX = 0f; private var dragY = 0f; private var hoverCell: Pair<Int, Int>? = null
         private var folderPage = false
+        private var backupPage = false
         private var dockPage = false
         private val dockStyle = DockStyle(this, prefs)
         private val photos = PhotoFrames(this)
@@ -409,8 +470,9 @@ class MainActivity : Activity() {
         private var folderDragSourceId: String? = null
 
         init {
-            if (!loadTiles()) seedDefaultTiles()
+            needsSeed = !loadTiles()
             fitRows()
+            refreshApps()
         }
 
         /** Moves anything saved below the last row (from the old 5-row grid) into free space. */
@@ -463,6 +525,7 @@ class MainActivity : Activity() {
             customisationPage = false
             widgetEnginePage = false
             folderPage = false
+            backupPage = false
             dockPage = false
             petPage = false
             folders.close(false)
@@ -490,6 +553,11 @@ class MainActivity : Activity() {
             }
             if (dockPage) {
                 dockPage = false
+                invalidate()
+                return true
+            }
+            if (backupPage) {
+                backupPage = false
                 invalidate()
                 return true
             }
@@ -525,23 +593,26 @@ class MainActivity : Activity() {
         private fun loadApps(): List<LauncherApp> {
             val pm = packageManager
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val seen = HashSet<String>()
+            val pack = prefs.getString("icon_pack", null)?.let { IconPack.load(pm, it) }
             return pm.queryIntentActivities(intent, 0).mapNotNull { ri ->
                 val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
                 if (pkg == packageName) return@mapNotNull null
                 val label = ri.loadLabel(pm).toString()
                 val bmp = runCatching {
-                    val dr = ri.loadIcon(pm)
+                    val dr = pack?.icon(pkg, ri.activityInfo.name) ?: ri.loadIcon(pm)
                     Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888).also { b ->
                         val c = Canvas(b); dr.setBounds(0, 0, 192, 192); dr.draw(c)
                     }
                 }.getOrElse { Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888) }
-                LauncherApp(pkg, label, bmp)
+                LauncherApp(if (seen.add(pkg)) pkg else "$pkg/${ri.activityInfo.name}", label, bmp)
             }.distinctBy { it.pkg }.sortedBy { it.label.lowercase(Locale.getDefault()) }
         }
 
         /** Reloading every icon on each resume made the home screen blink. */
         fun refreshAppsIfChanged() {
-            val known = apps.map { it.pkg }.toSet()
+            if (apps.isEmpty()) return
+            val known = apps.map { it.pkg.substringBefore('/') }.toSet()
             Thread {
                 val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
                 val now = packageManager.queryIntentActivities(intent, 0)
@@ -558,10 +629,17 @@ class MainActivity : Activity() {
         }
 
         fun refreshApps() {
-            val refreshed = loadApps()
+            val generation = ++loadGeneration
+            Thread {
+                val loaded = loadApps()
+                handler.post { if (!released && generation == loadGeneration) applyApps(loaded) }
+            }.start()
+        }
+
+        private fun applyApps(refreshed: List<LauncherApp>) {
             val refreshedPackages = refreshed.mapTo(mutableSetOf()) { it.pkg }
             tiles.flatMap { t -> t.folder.map { it.first } + t.pkg }.forEach { pkg ->
-                if (runCatching { packageManager.getApplicationInfo(pkg, 0) }.isSuccess) {
+                if (runCatching { packageManager.getApplicationInfo(pkg.substringBefore('/'), 0) }.isSuccess) {
                     refreshedPackages.add(pkg)
                 }
             }
@@ -573,12 +651,17 @@ class MainActivity : Activity() {
             oldIcons.forEach { old ->
                 if (refreshed.none { it.icon === old } && !old.isRecycled) old.recycle()
             }
+            if (needsSeed && tiles.isEmpty() && apps.isNotEmpty()) {
+                needsSeed = false
+                seedDefaultTiles()
+            }
             invalidate()
         }
 
         fun removePackageFromHome(pkg: String) {
             val changed = removeUnavailableApps(
-                tiles.flatMap { t -> t.folder.map { it.first } + t.pkg }.toSet() - pkg
+                tiles.flatMap { t -> t.folder.map { it.first } + t.pkg }
+                    .filter { it.substringBefore('/') != pkg }.toSet()
             )
             if (changed) invalidate()
         }
@@ -633,6 +716,7 @@ class MainActivity : Activity() {
             velocity = null
             customPromptBitmap?.takeUnless { it.isRecycled }?.recycle()
             customPromptBitmap = null
+            released = true
             apps.forEach { if (!it.icon.isRecycled) it.icon.recycle() }
         }
 
@@ -665,7 +749,9 @@ class MainActivity : Activity() {
         }
 
         private fun launchPkg(pkg: String) {
-            val launch = packageManager.getLaunchIntentForPackage(pkg)
+            val launch = if ('/' in pkg) Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(pkg.substringBefore('/'), pkg.substringAfter('/'))
+            else packageManager.getLaunchIntentForPackage(pkg)
             if (launch != null) {
                 val previous = prefs.getString("recent_apps", "").orEmpty()
                     .split("|").filter { it.isNotBlank() && it != pkg }
@@ -673,7 +759,8 @@ class MainActivity : Activity() {
                     "recent_apps",
                     (listOf(pkg) + previous).take(4).joinToString("|")
                 ).apply()
-                startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                runCatching { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                    .onFailure { Toast.makeText(context, "Cannot open app", Toast.LENGTH_SHORT).show() }
             } else {
                 Toast.makeText(context, "Cannot open app", Toast.LENGTH_SHORT).show()
             }
@@ -685,8 +772,20 @@ class MainActivity : Activity() {
 
         private fun seedDefaultTiles() {
             tiles.clear()
-            apps.take(cols).forEachIndexed { idx, app -> tiles += HomeTile("dock_$idx", -1, idx, 0, app.pkg, app.label) }
-            apps.drop(cols).take(cols * 2).forEachIndexed { idx, app -> tiles += HomeTile("home_$idx", 0, idx % cols, idx / cols, app.pkg, app.label) }
+            val wanted = listOf(
+                Intent(Intent.ACTION_DIAL),
+                Intent(Intent.ACTION_SENDTO, android.net.Uri.parse("smsto:")),
+                Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://example.com")),
+                Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+            ).mapNotNull { intent ->
+                val preferred = packageManager.resolveActivity(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+                preferred?.activityInfo?.packageName?.let { appMap[it] }
+                    ?: packageManager.queryIntentActivities(intent, 0)
+                        .firstNotNullOfOrNull { appMap[it.activityInfo.packageName] }
+            }
+            val dockApps = (wanted + apps).distinctBy { it.pkg }.take(cols)
+            dockApps.forEachIndexed { idx, app -> tiles += HomeTile("dock_$idx", -1, idx, 0, app.pkg, app.label) }
+            apps.filterNot { it in dockApps }.take(cols * 2).forEachIndexed { idx, app -> tiles += HomeTile("home_$idx", 0, idx % cols, idx / cols, app.pkg, app.label) }
             saveTiles()
         }
 
@@ -1387,7 +1486,7 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
             if (pkg == null) return
             val uninstall = action == 2
             val system = runCatching {
-                packageManager.getApplicationInfo(pkg, 0).flags and
+                packageManager.getApplicationInfo(pkg.substringBefore('/'), 0).flags and
                     android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
             }.getOrDefault(false)
             if (uninstall && system) {
@@ -1397,7 +1496,7 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
             runCatching {
                 startActivity(Intent(
                     if (uninstall) Intent.ACTION_DELETE else Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    android.net.Uri.parse("package:$pkg")
+                    android.net.Uri.parse("package:${pkg.substringBefore('/')}")
                 ))
             }.onFailure {
                 Toast.makeText(context, "Unable to open that screen", Toast.LENGTH_SHORT).show()
@@ -1789,7 +1888,7 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
         }
 
         private fun maxCustomisationScroll(): Float {
-            val contentBottom = customisationSafeTop() + 88f * d + 1228f * d
+            val contentBottom = customisationSafeTop() + 88f * d + 1347f * d
             val visibleBottom = height - 24f * d
             return (contentBottom - visibleBottom).coerceAtLeast(0f)
         }
@@ -1800,8 +1899,8 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
             val top = customisationSafeTop() + 88f * d
             val widgetEngine = RectF(left, top, right, top + 100f * d)
             val wallpaper = RectF(left, top + 112f * d, right, top + 224f * d)
-            val columns = RectF(left, top + 492f * d, right, top + 604f * d)
-            val labels = RectF(left, top + 616f * d, right, top + 702f * d)
+            val columns = RectF(left, top + 535f * d, right, top + 647f * d)
+            val labels = RectF(left, top + 659f * d, right, top + 745f * d)
 
             return mapOf(
                 "widgetEngine" to widgetEngine,
@@ -1811,7 +1910,8 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                 "blurSwitch" to RectF(right - 76f * d, top + 182f * d,
                     right - 18f * d, top + 216f * d),
 
-                "iconPanel" to RectF(left, top + 236f * d, right, top + 451f * d),
+                "iconPanel" to RectF(left, top + 236f * d, right, top + 494f * d),
+                "iconPackButton" to RectF(right - 142f * d, top + 453f * d, right - 12f * d, top + 485f * d),
                 "sizeMinus" to RectF(right - 132f * d, top + 281f * d,
                     right - 96f * d, top + 313f * d),
                 "sizePlus" to RectF(right - 48f * d, top + 281f * d,
@@ -1833,17 +1933,79 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                 "plus" to RectF(right - 48f * d, columns.top + 51f * d,
                     right - 12f * d, columns.top + 91f * d),
                 "labels" to labels,
-                "drawerMinus" to RectF(right - 132f * d, top + 714f * d, right - 96f * d, top + 750f * d),
-                "drawerPlus" to RectF(right - 48f * d, top + 714f * d, right - 12f * d, top + 750f * d),
-                "folderCard" to RectF(left, top + 766f * d, right, top + 830f * d),
-                "hiddenCard" to RectF(left, top + 842f * d, right, top + 906f * d),
-                "defaultCard" to RectF(left, top + 918f * d, right, top + 982f * d),
-                "dockCard" to RectF(left, top + 994f * d, right, top + 1058f * d),
-                "photoCard" to RectF(left, top + 1070f * d, right, top + 1134f * d),
-                "petCard" to RectF(left, top + 1146f * d, right, top + 1210f * d),
+                "drawerMinus" to RectF(right - 132f * d, top + 757f * d, right - 96f * d, top + 793f * d),
+                "drawerPlus" to RectF(right - 48f * d, top + 757f * d, right - 12f * d, top + 793f * d),
+                "folderCard" to RectF(left, top + 809f * d, right, top + 873f * d),
+                "hiddenCard" to RectF(left, top + 885f * d, right, top + 949f * d),
+                "defaultCard" to RectF(left, top + 961f * d, right, top + 1025f * d),
+                "dockCard" to RectF(left, top + 1037f * d, right, top + 1101f * d),
+                "photoCard" to RectF(left, top + 1113f * d, right, top + 1177f * d),
+                "petCard" to RectF(left, top + 1189f * d, right, top + 1253f * d),
+                "backupCard" to RectF(left, top + 1265f * d, right, top + 1329f * d),
                 "labelsSwitch" to RectF(right - 76f * d, labels.top + 25f * d,
                     right - 18f * d, labels.top + 61f * d)
             )
+        }
+
+        /** Back, back up, restore, reset. */
+        private fun backupRows(top: Float): List<RectF> {
+            val left = sidePad()
+            val right = width - sidePad()
+            return listOf(RectF(left, top, left + 90f * d, top + 48f * d)) +
+                (0..2).map { RectF(left, top + (88f + it * 76f) * d, right, top + (152f + it * 76f) * d) }
+        }
+
+        private fun drawBackupPage(c: Canvas, top: Float) {
+            p.shader = null
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(75, 8, 12, 25)
+            c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), p)
+            val rows = backupRows(top)
+            p.textAlign = Paint.Align.LEFT
+            p.color = Color.WHITE
+            p.textSize = 15f * sd
+            c.drawText("‹  Back", rows[0].left + 4f * d, rows[0].centerY() + 5f * sd, p)
+            p.textAlign = Paint.Align.CENTER
+            p.textSize = 20f * sd
+            c.drawText("Backup & reset", width / 2f, rows[0].centerY() + 7f * sd, p)
+            listOf("Back up layout", "Restore layout", "Reset to default").forEachIndexed { index, name ->
+                val card = rows[index + 1]
+                drawLiquidGlass(c, card, 23f * d, 0.94f)
+                p.textAlign = Paint.Align.LEFT
+                p.textSize = 15f * sd
+                p.color = if (index == 2) Color.rgb(255, 138, 128) else Color.WHITE
+                c.drawText(name, card.left + 18f * d, card.centerY() + 5f * sd, p)
+            }
+        }
+
+        private fun confirmReset() {
+            android.app.AlertDialog.Builder(context)
+                .setTitle("Reset Pixit?")
+                .setMessage("Home layout, folders, dock, hidden apps, pets, frames and all customisation return to default. This cannot be undone. Your wallpaper stays.")
+                .setPositiveButton("Reset") { _, _ ->
+                    prefs.edit().clear().commit()
+                    this@MainActivity.recreate()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        private fun chooseIconPack() {
+            val packs = IconPack.installed(context)
+            val names = listOf("System icons") + packs.map { it.second }
+            val current = prefs.getString("icon_pack", null)
+            val checked = packs.indexOfFirst { it.first == current } + 1
+            android.app.AlertDialog.Builder(context)
+                .setTitle(if (packs.isEmpty()) "No icon packs installed" else "Icon pack")
+                .setSingleChoiceItems(names.toTypedArray(), checked) { dialog, which ->
+                    prefs.edit().apply {
+                        if (which == 0) remove("icon_pack") else putString("icon_pack", packs[which - 1].first)
+                    }.apply()
+                    dialog.dismiss()
+                    refreshApps()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
 
         private fun applyColumnCount(next: Int) {
@@ -1901,6 +2063,10 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
             }
             if (folderPage) {
                 folders.drawSettings(c, width, height, customTop, sidePad())
+                return
+            }
+            if (backupPage) {
+                drawBackupPage(c, customTop)
                 return
             }
             p.shader = null
@@ -1973,7 +2139,7 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                 c.drawCircle(cx, rect.centerY(), radius, p)
             }
 
-            listOf("folderCard" to "Folders  ›", "hiddenCard" to "Hidden apps  ›", "defaultCard" to "Set as default launcher  ›", "dockCard" to "Dock shape and glass  ›", "photoCard" to "Add photo frame  +", "petCard" to "Dock pets  ›").forEach { (key, name) ->
+            listOf("folderCard" to "Folders  ›", "hiddenCard" to "Hidden apps  ›", "defaultCard" to "Set as default launcher  ›", "dockCard" to "Dock shape and glass  ›", "photoCard" to "Add photo frame  +", "petCard" to "Dock pets  ›", "backupCard" to "Backup & reset  ›").forEach { (key, name) ->
                 r[key]?.let { card ->
                     drawLiquidGlass(c, card, 23f * d, 0.94f)
                     p.textAlign = Paint.Align.LEFT; p.textSize = 15f * sd; p.color = Color.WHITE
@@ -2054,6 +2220,7 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                 c.drawText("Icon shape", card.left + 18f * d, card.top + 109f * d, p)
                 c.drawText("Icon spacing", card.left + 18f * d, card.top + 152f * d, p)
                 c.drawText("Label text size", card.left + 18f * d, card.top + 195f * d, p)
+                c.drawText("Icon pack", card.left + 18f * d, card.top + 238f * d, p)
 
                 fun drawAdjust(minusKey: String, plusKey: String, value: String) {
                     val minus = r[minusKey]!!
@@ -2082,6 +2249,16 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                 p.textSize = 12f * sd
                 p.color = Color.WHITE
                 c.drawText(iconShape, shape.centerX(), shape.centerY() + 4f * sd, p)
+
+                val packButton = r["iconPackButton"]!!
+                p.color = Color.argb(75, 255, 255, 255)
+                c.drawRoundRect(packButton, 11f * d, 11f * d, p)
+                p.color = Color.WHITE
+                val packName = prefs.getString("icon_pack", null)?.let { id ->
+                    runCatching { packageManager.getApplicationInfo(id, 0).loadLabel(packageManager).toString() }.getOrNull()
+                } ?: "System"
+                val shown = if (packName.length > 16) packName.take(15) + "…" else packName
+                c.drawText(shown, packButton.centerX(), packButton.centerY() + 4f * sd, p)
             }
 
             p.textAlign = Paint.Align.CENTER
@@ -2094,7 +2271,7 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
             p.textSize = 13f * sd
             p.color = Color.argb(220, 235, 240, 255)
             c.drawText("Home Screen", sidePad() + 4f * d,
-                customTop + 578f * d, p)
+                customTop + 621f * d, p)
 
             r["labels"]?.let { card ->
                 drawLiquidGlass(c, card, 23f * d, 0.92f)
@@ -2244,6 +2421,19 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                 invalidate()
                 return true
             }
+            if (customisationPage && backupPage) {
+                if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                    val rows = backupRows(customisationSafeTop())
+                    when {
+                        rows[0].contains(ev.x, ev.y) -> backupPage = false
+                        rows[1].contains(ev.x, ev.y) -> pickBackupFile(true)
+                        rows[2].contains(ev.x, ev.y) -> pickBackupFile(false)
+                        rows[3].contains(ev.x, ev.y) -> confirmReset()
+                    }
+                    invalidate()
+                }
+                return true
+            }
             if (customisationPage && folderPage) {
                 if (!folders.onSettingsTouch(ev, customisationSafeTop())) folderPage = false
                 invalidate()
@@ -2296,6 +2486,11 @@ tiles.filter { it.page == currentPage }.forEach { t -> drawTile(c, t, tileBounds
                                     invalidate()
                                 }
                                 controls["hiddenCard"]!!.contains(ev.x, contentY) -> chooseHiddenApps()
+                                controls["backupCard"]!!.contains(ev.x, contentY) -> {
+                                    backupPage = true
+                                    invalidate()
+                                }
+                                controls["iconPackButton"]!!.contains(ev.x, contentY) -> chooseIconPack()
                                 controls["defaultCard"]!!.contains(ev.x, contentY) -> runCatching {
                                     context.startActivity(Intent(Settings.ACTION_HOME_SETTINGS))
                                 }
